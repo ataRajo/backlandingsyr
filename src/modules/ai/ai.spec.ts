@@ -2,6 +2,7 @@ import { runAgent } from './ai.agent';
 import { AiGateway } from './ai.gateway';
 import { AiConfig } from './ai.config';
 import { createTools, signStatus } from './ai.tools';
+import { describeSize } from './ai.size';
 
 // Fake data source with the same shapes as the real landsyr/tsyrback responses.
 const tpl = (id: number, model: string, display: string) => ({ id, model, type: 'عرضي', display_type: display, size: '900X300', image: 'img' + id });
@@ -11,8 +12,8 @@ const sign = (id: number, region: number, regionName: string, t: any, over: any 
     template: t, city: { id: 12, name: 'دمشق' }, region: { id: region, name: regionName },
     image: 's' + id, roadsign_code: 'TRB-' + id, ai_results: null, ...over,
 });
-const T91 = tpl(91, 'TRB', 'physical');
-const T77 = tpl(77, 'LED', 'digital');
+const T91 = { ...tpl(91, 'TRB', 'physical'), size: '300X800' };
+const T77 = { ...tpl(77, 'V', 'digital'), size: '100X200' };
 
 const fake = (): AiGateway & { calls: any[] } => {
     const calls: any[] = [];
@@ -21,6 +22,11 @@ const fake = (): AiGateway & { calls: any[] } => {
         cities: async () => [{ id: 11, name: 'حلب' }, { id: 12, name: 'دمشق' }],
         regions: async () => [{ id: 135, name: 'نفق تروبيكانا', city_id: 12 }, { id: 153, name: 'المزة', city_id: 12 }],
         printings: async () => [{ id: 1, type: 'فلكس عاكس', price: 9 }, { id: 2, type: 'فلكس عادي', price: 7 }],
+        templates: async () => [
+            { id: 91, model: 'TRB', type: 'عرضي', display_type: 'physical', size: '300X800', advertising_space: 24 },
+            { id: 77, model: 'V', type: 'جزرة', display_type: 'digital', size: '100X200', advertising_space: 2 },
+        ],
+        productTypes: async () => [1, 2],
         roadsigns: async (p) => {
             calls.push(p);
             // the real API returns only available signs; a week later one more sign is free
@@ -38,7 +44,7 @@ const fake = (): AiGateway & { calls: any[] } => {
     };
 };
 
-const cfg: AiConfig = { companyName: 'X', agentName: 'سلمى', currency: 'USD', productType: 1, printingId: 2, model: 'm', notes: '', contacts: { damascus: '1', aleppo: '2' } };
+const cfg: AiConfig = { companyName: 'X', agentName: 'سلمى', currency: 'USD', productType: 1, printingId: 2, model: 'm', notes: '', contacts: { damascus: '+963 11 111', aleppo: '+963 21 222' }, productTypeLabels: {} };
 const mkCtx = () => ({ known: new Map<number, any>(), shown: [], period: null });
 
 describe('AI employee tools', () => {
@@ -95,6 +101,94 @@ describe('AI employee tools', () => {
         }
         expect((await t.impl.find_region({ name: 'xyz بلا', city_id: 11 })).found).toBe(false);
         expect((await t.impl.find_region({ name: 'المزة', city_id: 11 })).in_other_city[0].id).toBe(3);
+    });
+
+    it('find_region finds a region inside a whole sentence and detects the city', async () => {
+        const data = fake();
+        data.regions = async () => [
+            { id: 1, name: 'الجميلية', city_id: 11 }, { id: 2, name: 'العزيزية', city_id: 11 },
+            { id: 3, name: 'المزة', city_id: 12 }, { id: 5, name: 'الجميلية', city_id: 99 },
+        ];
+        const t = createTools({ cfg, data, ctx: mkCtx() });
+        const r = await t.impl.find_region({ name: 'بدي لوحات بجمايلية بحلب حجم صغير' });
+        expect(r.matches[0].name).toBe('الجميلية');
+        expect(r.matches[0].city_id).toBe(11);
+        expect(r.matches[0].city).toBe('حلب');
+        // missing region: hands back the real list instead of a bare "not found"
+        const none = await t.impl.find_region({ name: 'منطقة وهمية', city_id: 11 });
+        expect(none.found).toBe(false);
+        expect(none.available_regions).toEqual(['الجميلية', 'العزيزية']);
+    });
+
+    it('list_sizes only returns sizes that exist, derived from width x height', async () => {
+        const t = createTools({ cfg, data: fake(), ctx: mkCtx() });
+        const r = await t.impl.list_sizes({});
+        expect(r.available_sizes.map((g: any) => g.size_class)).toEqual(['small', 'large']);
+        expect(r.missing_sizes).toEqual(['متوسط', 'ضخم']);
+        expect(r.available_sizes[1].models[0]).toMatchObject({ model: 'TRB', width_m: 8, height_m: 3, area_m2: 24 });
+    });
+
+    it('size_class filters signs by real dimensions', async () => {
+        const t = createTools({ cfg, data: fake(), ctx: mkCtx() });
+        const small = await t.impl.search_signs({ city_id: 12, start_date: '2026-11-03', end_date: '2026-12-04', size_class: 'small' });
+        expect(small.signs.map((s: any) => s.id)).toEqual([2001]);
+        expect((await t.impl.search_signs({ city_id: 12, start_date: 'a', end_date: 'b', size_class: 'medium' })).total).toBe(0);
+    });
+
+    it('get_quote refuses to price until the fixed questions are answered', async () => {
+        const data = fake();
+        const spy = jest.spyOn(data, 'calculate');
+        const t = createTools({ cfg, data, ctx: mkCtx() });
+        const r = await t.impl.get_quote({ city_id: 12, start_date: '2026-11-03', end_date: '2026-12-04', size_class: 'large' });
+        expect(r.ready).toBe(false);
+        expect(r.missing.length).toBe(3); // printing, product type, company
+        expect(spy).not.toHaveBeenCalled();
+    });
+
+    it('get_quote -> official price per sign, then a free WhatsApp link built server-side', async () => {
+        const data = fake();
+        const ctx: any = mkCtx();
+        const t = createTools({ cfg, data, ctx });
+        const q = await t.impl.get_quote({
+            city_id: 11, region_id: 135, size_class: 'large', start_date: '2026-11-03', end_date: '2026-12-04',
+            printing_id: 2, product_type: 1, company_name: 'مطعم الشام',
+        });
+        expect(q.ready).toBe(true);
+        expect(q.by_size.map((g: any) => g.size_class)).toEqual(['large']);
+        expect(q.by_size[0].signs[0]).toMatchObject({ code: 'TRB-1813', region: 'نفق تروبيكانا', width_m: 8, height_m: 3, price: 1089 });
+        expect(ctx.shown.length).toBe(1);
+
+        const w = await t.impl.whatsapp_link({ sign_ids: [1813], customer_name: 'أحمد' });
+        expect(w.created).toBe(true);
+        expect(ctx.whatsapp.phone).toBe('+963 21 222'); // city 11 = حلب -> Aleppo office
+        expect(ctx.whatsapp.url).toMatch(/^https:\/\/wa\.me\/96321222\?text=/);
+        expect(ctx.whatsapp.text).toContain('مطعم الشام');
+        expect(ctx.whatsapp.text).toContain('1089');
+        expect(ctx.whatsapp.text).toContain('2026-11-03');
+    });
+
+    it('size classes follow the company definition (area = width x height)', () => {
+        const cls = (z: string) => describeSize({ size: z })!.size_class;
+        expect(cls('1X2')).toBe('small');      // 2 m2
+        expect(cls('3X1')).toBe('small');      // 3 m2
+        expect(cls('2X3')).toBe('medium');     // 6 m2
+        expect(cls('200X400')).toBe('medium'); // 8 m2, cm -> m
+        expect(cls('3*8')).toBe('large');      // 24 m2
+        expect(cls('300X800')).toBe('large');
+        expect(cls('400X1000')).toBe('huge');  // 40 m2
+    });
+
+    it('get_quote without a size lists ALL free signs of the region, grouped by size with dimensions and price', async () => {
+        const ctx: any = mkCtx();
+        const t = createTools({ cfg, data: fake(), ctx });
+        const q = await t.impl.get_quote({
+            city_id: 12, region_id: 135, start_date: '2026-11-03', end_date: '2026-12-04',
+            printing_id: 2, product_type: 1, company_name: 'X',
+        });
+        expect(q.available_total).toBe(2);
+        expect(q.by_size.map((g: any) => g.size_label)).toEqual(['صغير', 'كبير']); // smallest first
+        expect(q.by_size[0].signs[0]).toMatchObject({ id: 2001, width_m: 2, height_m: 1, area_m2: 2, price: 1089 });
+        expect(ctx.shown.map((x: any) => x.id)).toEqual([2001, 1813]);
     });
 
     it('status helper', () => {

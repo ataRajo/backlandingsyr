@@ -8,6 +8,8 @@ export interface AiConfig {
     model: string;
     notes: string;
     contacts: { damascus: string; aleppo: string };
+    /** Labels for products.type ids, e.g. AI_PRODUCT_TYPE_LABELS='{"1":"منتج","2":"خدمة"}'. Unset = ids only. */
+    productTypeLabels: Record<string, string>;
 }
 
 export const getAiConfig = (): AiConfig => ({
@@ -22,5 +24,19 @@ export const getAiConfig = (): AiConfig => ({
         damascus: process.env.AI_CONTACT_DAMASCUS || '+963 977 888 981',
         aleppo: process.env.AI_CONTACT_ALEPPO || '+963 992 400 040',
     },
+    // ASSUMPTION: ids 1/2/3 = محلي / أجنبي / محلي وأجنبي. Verify against products.type, or override from .env.
+    productTypeLabels: { '1': 'محلي', '2': 'أجنبي', '3': 'محلي وأجنبي', ...parseLabels(process.env.AI_PRODUCT_TYPE_LABELS) },
     notes: 'نحن شركة إعلانات طرقية في سوريا. اللوحات إما physical (مطبوعة) أو digital (شاشات). الحجز بوحدات من ~14 يوم.',
 });
+
+function parseLabels(raw?: string): Record<string, string> {
+    try {
+        const v = raw ? JSON.parse(raw) : {};
+        return v && typeof v === 'object' ? v : {};
+    } catch {
+        return {};
+    }
+}
+
+/** wa.me wants digits only: "+963 977 888 981" -> "963977888981". */
+export const waNumber = (phone: string) => phone.replace(/\D/g, '');

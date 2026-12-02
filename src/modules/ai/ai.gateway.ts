@@ -8,6 +8,10 @@ export interface AiGateway {
     cities(): Promise<any[]>;
     regions(): Promise<any[]>;
     printings(): Promise<any[]>;
+    /** Sign templates (models/sizes) that really exist in our DB, optionally only those installed in a city/region. */
+    templates(filter?: { city_id?: number; region_id?: number }): Promise<any[]>;
+    /** Distinct product types that have a price in the products table. */
+    productTypes(): Promise<number[]>;
     roadsigns(params: Record<string, any>): Promise<any[]>;
     calculate(payload: any): Promise<any>;
 }
@@ -15,8 +19,16 @@ export interface AiGateway {
 const TTL_MS = 10 * 60 * 1000;
 const TIMEOUT_MS = 20000;
 
-export const unwrap = (x: any): any[] =>
-    Array.isArray(x) ? x : Array.isArray(x?.data) ? x.data : [];
+/** The upstream wraps lists differently per endpoint ([..], {data:[..]}, {data:{data:[..]}}, {regions:[..]}). */
+export const unwrap = (x: any, depth = 0): any[] => {
+    if (Array.isArray(x)) return x;
+    if (!x || typeof x !== 'object' || depth > 3) return [];
+    for (const k of ['data', 'regions', 'cities', 'items', 'results']) {
+        const v = unwrap(x[k], depth + 1);
+        if (v.length) return v;
+    }
+    return [];
+};
 
 /**
  * Same data sources the public endpoints use (SYRIAN_BASE_URL + local printings table),
@@ -62,6 +74,29 @@ export class AiDataService implements AiGateway {
         return this.cached('printings', async () => {
             const rows = await this.prisma.client.printings.findMany({ orderBy: { id: 'asc' } });
             return rows.map((p: any) => ({ id: Number(p.id), type: p.type, price: Number(p.price ?? 0) }));
+        });
+    }
+
+    templates(filter: { city_id?: number; region_id?: number } = {}) {
+        return this.cached(`templates:${filter.city_id ?? ''}:${filter.region_id ?? ''}`, async () => {
+            const where: Record<string, any> = {};
+            if (filter.city_id) where.city_id = BigInt(filter.city_id);
+            if (filter.region_id) where.region_id = BigInt(filter.region_id);
+            const rows = await this.prisma.client.templates.findMany({
+                where: Object.keys(where).length ? { road_signs: { some: where } } : undefined,
+                orderBy: { id: 'asc' },
+            });
+            return rows.map((t: any) => ({
+                id: Number(t.id), model: t.model, type: t.type, display_type: t.display_type,
+                size: t.size, advertising_space: Number(t.advertising_space ?? 0),
+            }));
+        });
+    }
+
+    productTypes() {
+        return this.cached('productTypes', async () => {
+            const rows = await this.prisma.client.products.findMany({ select: { type: true }, distinct: ['type'], orderBy: { type: 'asc' } });
+            return rows.map((r: any) => Number(r.type));
         });
     }
 

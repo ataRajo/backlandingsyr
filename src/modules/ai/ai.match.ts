@@ -55,15 +55,48 @@ export interface RegionMatch {
     score: number;
 }
 
-/** Best region candidates for a free-text name. `confident` only when one is clearly the right one. */
+/** Best similarity between a region name and any 1-3 word window of a longer sentence ("لوحات بجميلية حلب"). */
+export function similarityInText(text: string, candidate: string): number {
+    const whole = similarity(text, candidate);
+    const words = normalizeAr(text).split(' ').filter(Boolean);
+    const c = normalizeAr(candidate);
+    if (words.length < 2 || c.length < 3) return whole;
+    const span = Math.min(3, c.split(' ').length + 1);
+    let best = whole;
+    for (let n = 1; n <= Math.min(span, words.length); n++)
+        for (let i = 0; i + n <= words.length; i++) {
+            const w = words.slice(i, i + n).join(' ');
+            // also try without a one-letter attached preposition (ب في / ل إلى / و و): بجميلية ~ جميلية
+            const variants = /^[بولفك]/.test(w) && w.length > 4 ? [w, w.slice(1)] : [w];
+            for (const v of variants) {
+                if (v.length < 3) continue;
+                // inside a sentence only an (almost) full-name hit counts, so "حي" or "لوحات" never match half a name
+                const sc = v === c ? 1 : similarity(v, candidate);
+                if (sc >= 0.8) best = Math.max(best, sc);
+            }
+        }
+    return best;
+}
+
+/** Best region candidates for a free-text name or sentence. `confident` only when one is clearly the right one. */
 export function matchRegions(query: string, regions: any[], cityId?: number) {
     const pool = regions.filter((r) => !cityId || Number(r.city_id) === Number(cityId));
     const ranked: RegionMatch[] = pool
-        .map((r) => ({ id: Number(r.id), name: String(r.name), city_id: Number(r.city_id), score: Math.round(similarity(query, r.name) * 100) / 100 }))
+        .map((r) => ({ id: Number(r.id), name: String(r.name), city_id: Number(r.city_id), score: Math.round(similarityInText(query, r.name) * 100) / 100 }))
         .filter((m) => m.score >= 0.6)
         .sort((a, b) => b.score - a.score)
         .slice(0, 4);
     const [first, second] = ranked;
     const confident = !!first && first.score >= 0.8 && (!second || first.score - second.score >= 0.1);
     return { confident, matches: ranked };
+}
+
+/** City named anywhere in the text (حلب / بحلب / مدينة حلب). */
+export function matchCity(text: string, cities: any[]): { id: number; name: string } | null {
+    let best: { id: number; name: string; score: number } | null = null;
+    for (const c of cities) {
+        const sc = similarityInText(text, c.name);
+        if (sc >= 0.85 && (!best || sc > best.score)) best = { id: Number(c.id), name: String(c.name), score: sc };
+    }
+    return best && { id: best.id, name: best.name };
 }

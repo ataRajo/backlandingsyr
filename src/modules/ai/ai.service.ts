@@ -74,7 +74,7 @@ export class AiService implements OnModuleDestroy {
             if (process.env.AI_DEBUG_TRACE) this.logger.log(JSON.stringify(out.trace));
             // Fire-and-forget: the admin log must never slow down or break the chat.
             void this.log.record(sid, message.trim(), out.reply, session.ctx.lead);
-            return { session_id: sid, reply: out.reply, signs: out.signs, period: out.period };
+            return { session_id: sid, reply: out.reply, signs: out.signs, period: out.period, whatsapp: out.whatsapp };
         } catch (e: any) {
             this.logger.error(`chat failed: ${e?.message}`);
             if (process.env.AI_DEBUG_ERRORS) {

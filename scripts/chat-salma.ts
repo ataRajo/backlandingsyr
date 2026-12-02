@@ -18,6 +18,11 @@ const data: any = {
     cities: async () => [{ id: 11, name: 'حلب' }, { id: 12, name: 'دمشق' }],
     regions: async () => [{ id: 153, name: 'المزة', city_id: 12 }, { id: 154, name: 'أبو رمانة', city_id: 12 }],
     printings: async () => [{ id: 1, type: 'فلكس عاكس', price: 9 }, { id: 2, type: 'فلكس عادي', price: 7 }],
+    templates: async () => [
+        { id: 91, model: 'TRB', type: 'عرضي', display_type: 'physical', size: '6X3', advertising_space: 18 },
+        { id: 77, model: 'LED', type: 'عرضي', display_type: 'digital', size: '4X2', advertising_space: 8 },
+    ],
+    productTypes: async () => [1, 2],
     roadsigns: async (p: any) => {
         let rows = [
             sign(1785, 153, 'المزة', T91, 'أوتوستراد المزة', 'باتجاه الساحة'),

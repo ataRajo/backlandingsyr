@@ -1,12 +1,14 @@
 import { AiGateway } from './ai.gateway';
-import { AiConfig } from './ai.config';
-import { matchRegions } from './ai.match';
+import { AiConfig, waNumber } from './ai.config';
+import { matchCity, matchRegions } from './ai.match';
+import { describeSize, SIZE_LABEL_AR, SizeClass, toSizeClass } from './ai.size';
 
 // Tools the model can call. Everything returned to the model comes from the company's
 // real data. The model never touches the database directly.
 
 const MAX_SIGNS_TO_MODEL = 8;
 const MAX_PRICED = 6;
+const MAX_QUOTED = 12; // signs listed (and priced) per quote
 const DAY = 86400000;
 
 const iso = (d: Date) => d.toISOString().slice(0, 10);
@@ -21,6 +23,11 @@ export function signStatus(s: any): SignStatus {
     return Array.isArray(s.available_date_ranges) && s.available_date_ranges.length ? 'partial' : 'booked';
 }
 
+const sizeInfo = (t: any) => {
+    const d = describeSize(t);
+    return d ? { size_class: d.size_class, size_label: d.size_label, area_m2: d.area_m2, width_m: d.width_m, height_m: d.height_m } : {};
+};
+
 export function compactSign(s: any) {
     return {
         id: s.id,
@@ -34,7 +41,7 @@ export function compactSign(s: any) {
         city: s.city?.name,
         template_id: s.template_id,
         template: s.template
-            ? { model: s.template.model, type: s.template.type, display: s.template.display_type, size: s.template.size }
+            ? { model: s.template.model, type: s.template.type, display: s.template.display_type, size: s.template.size, ...sizeInfo(s.template) }
             : undefined,
         // Real data only. null stays absent so the model cannot "fill in" numbers.
         audience_data: s.ai_results || undefined,
@@ -52,7 +59,7 @@ export function card(s: any) {
         city: s.city?.name,
         template: s.template && {
             id: s.template.id, model: s.template.model, type: s.template.type,
-            display_type: s.template.display_type, size: s.template.size, image: s.template.image,
+            display_type: s.template.display_type, size: s.template.size, image: s.template.image, ...sizeInfo(s.template),
         },
         image: s.image,
         lat: s.latitudeX,
@@ -69,6 +76,10 @@ export interface AgentContext {
     lead?: Record<string, string>;
     /** Sign ids that genuinely match what the customer asked for (last search). Only these may become cards. */
     presentable?: Set<number>;
+    /** Free WhatsApp hand-off (wa.me link with a prefilled message). No WhatsApp API involved. */
+    whatsapp?: { url: string; phone: string; text: string } | null;
+    /** The answers collected by the fixed scenario (kept server-side for the WhatsApp message). */
+    request?: Record<string, any>;
 }
 
 export function createTools(deps: { cfg: AiConfig; data: AiGateway; ctx: AgentContext }) {
@@ -117,20 +128,155 @@ export function createTools(deps: { cfg: AiConfig; data: AiGateway; ctx: AgentCo
                 .map((r: any) => ({ id: r.id, name: r.name }));
         },
 
-        // Fuzzy region lookup (typos / spelling variants). Never guess: the model must ask when not confident.
+        // Fuzzy region lookup over the REAL region list. Accepts a name or a whole sentence ("لوحات بجميلية حلب").
+        // The city may be omitted: it is detected from the text, and each match says which city it belongs to.
         async find_region({ name, city_id }) {
-            const regions = await data.regions();
-            const r = matchRegions(name, regions, city_id);
-            if (!r.matches.length && city_id) {
-                // maybe the area belongs to another city
+            const [regions, cities] = await Promise.all([data.regions(), data.cities()]);
+            const cityName = (id: number) => cities.find((c: any) => Number(c.id) === Number(id))?.name;
+            const withCity = (ms: any[]) => ms.map((m) => ({ ...m, city: cityName(m.city_id) }));
+            const detected = city_id ? null : matchCity(name, cities);
+            const cid = city_id || detected?.id;
+
+            const r = matchRegions(name, regions, cid);
+            if (r.matches.length) return { found: true, confident: r.confident, city: detected?.name, matches: withCity(r.matches) };
+            if (cid) {
                 const other = matchRegions(name, regions);
-                if (other.matches.length) return { found: false, in_other_city: other.matches };
+                if (other.matches.length) return { found: false, in_other_city: withCity(other.matches) };
+                // really not in our DB: hand over the real list so the customer can pick
+                const list = regions.filter((x: any) => Number(x.city_id) === Number(cid)).map((x: any) => x.name);
+                return { found: false, city: cityName(cid), available_regions: list.slice(0, 60), total_regions: list.length };
             }
-            return r.matches.length ? { found: true, confident: r.confident, matches: r.matches } : { found: false };
+            return { found: false };
         },
 
-        async search_signs({ city_id, start_date, end_date, region_id, template_id }) {
-            const all = await data.roadsigns({ city_id, start_date, end_date, region_id, template_id });
+        // Sizes that really exist in our DB (decided by width x height), optionally for a city/region.
+        async list_sizes({ city_id, region_id }) {
+            const templates = await data.templates({ city_id, region_id });
+            const groups: Record<string, any> = {};
+            for (const t of templates) {
+                const d = describeSize(t);
+                if (!d) continue;
+                const g = (groups[d.size_class] ||= { size_class: d.size_class, size_label: d.size_label, models: [] });
+                g.models.push({ template_id: t.id, model: t.model, display: t.display_type, size: t.size, width_m: d.width_m, height_m: d.height_m, area_m2: d.area_m2 });
+            }
+            const order: SizeClass[] = ['small', 'medium', 'large', 'huge'];
+            return {
+                available_sizes: order.filter((k) => groups[k]).map((k) => groups[k]),
+                missing_sizes: order.filter((k) => !groups[k]).map((k) => SIZE_LABEL_AR[k]),
+            };
+        },
+
+        // Product types that have prices in our DB (labels only if the company configured them).
+        async list_product_types() {
+            const ids = await data.productTypes();
+            return ids.map((id) => ({ id, label: cfg.productTypeLabels[String(id)] }));
+        },
+
+        // The scenario gate: a quote exists only once every fixed question is answered.
+        // Finds free signs (region + size), prices them with the official calculator and shows the cards.
+        async get_quote(a) {
+            const missing: string[] = [];
+            if (!a.city_id) missing.push('city_id (المحافظة)');
+            if (!a.start_date || !a.end_date) missing.push('start_date/end_date (تاريخ البداية والنهاية)');
+            if (!a.printing_id) missing.push('printing_id (نوع الطباعة، من list_printings)');
+            if (a.product_type == null) missing.push('product_type (نوع المنتج، من list_product_types)');
+            if (!String(a.company_name ?? '').trim()) missing.push('company_name (اسم الشركة)');
+            if (missing.length) return { ready: false, missing, instruction: 'اسألي الزبون عن الناقص فقط ثم أعيدي الاستدعاء. لا تعطي أي سعر قبل ذلك.' };
+
+            const found = await impl.search_signs({
+                city_id: a.city_id, start_date: a.start_date, end_date: a.end_date,
+                region_id: a.region_id, template_id: a.template_id, size_class: a.size_class,
+            });
+            if (found.error) return found;
+            // Every free sign that really matches (not only the few the model saw), smallest first.
+            const free = [...(ctx.presentable ?? [])]
+                .map((id) => ctx.known.get(id))
+                .filter(Boolean)
+                .sort((x, y) => (describeSize(x.template)?.area_m2 ?? 0) - (describeSize(y.template)?.area_m2 ?? 0) || String(x.roadsign_code).localeCompare(String(y.roadsign_code)));
+            ctx.shown = [];
+            if (!free.length) {
+                return { ready: true, available: 0, message: 'لا توجد لوحات متاحة بهذه المواصفات في هذه الفترة. اعرضي على الزبون تغيير المنطقة/الحجم/التواريخ أو اقتراح مناطق أخرى.' };
+            }
+            // One official calculator call per sign (so each has its own price), a few at a time.
+            const opts = { product_type: a.product_type, printing_id: a.printing_id };
+            const batch = free.slice(0, MAX_QUOTED);
+            const priced: { s: any; p: any }[] = [];
+            for (let i = 0; i < batch.length; i += 6) {
+                priced.push(...(await Promise.all(batch.slice(i, i + 6).map(async (s) => ({ s, p: await priceOf([s], a.start_date, a.end_date, opts).catch(() => null) })))));
+            }
+            const ok = priced.filter((x) => x.p?.total_price != null);
+            if (!ok.length) return { error: 'calculator_failed', message: 'تعذّر حساب السعر الآن، اعتذري واقترحي المحاولة بعد قليل.' };
+            ctx.shown = ok.map((x) => ({ id: Number(x.s.id), price: x.p.total_price }));
+            ctx.period = { start_date: a.start_date, end_date: a.end_date };
+            ctx.request = { ...a };
+            (ctx.lead ||= {}).company = String(a.company_name).trim().slice(0, 200);
+
+            const groups: Record<string, any> = {};
+            for (const x of ok) {
+                const d = describeSize(x.s.template);
+                const key = d?.size_class ?? 'unknown';
+                (groups[key] ||= { size_class: key, size_label: d?.size_label ?? 'غير محدد', signs: [] }).signs.push({
+                    id: x.s.id,
+                    code: x.s.roadsign_code,
+                    name: x.s.place,
+                    directions: x.s.directions,
+                    region: x.s.region?.name,
+                    model: x.s.template?.model,
+                    display: x.s.template?.display_type,
+                    width_m: d?.width_m,
+                    height_m: d?.height_m,
+                    area_m2: d?.area_m2,
+                    price: x.p.total_price,
+                    advertising_price: x.p.advertising_price,
+                    printing_price: x.p.printing_price,
+                });
+            }
+            return {
+                ready: true,
+                available_total: free.length,
+                listed: ok.length,
+                more_not_listed: free.length > ok.length ? free.length - ok.length : undefined,
+                currency: cfg.currency,
+                by_size: Object.values(groups),
+                next: 'اعرضي اللوحات مصنفة حسب الحجم، لكل لوحة: اسمها/موقعها، مقاسها بالمتر، وسعرها. إن وُجد more_not_listed فاذكري ذلك واعرضي تضييق الطلب بحجم محدد. ثم اسألي: هل تريد إكمال الحجز عبر واتساب أم أقترح عليك لوحات في مناطق أخرى؟',
+            };
+        },
+
+        // Free WhatsApp hand-off: the text is built here from verified data; the model only chooses the signs.
+        async whatsapp_link({ sign_ids, city_id, customer_name }) {
+            const r = ctx.request || {};
+            const period = ctx.period;
+            const ids = ((sign_ids as number[]) || []).map(Number).filter((id) => ctx.known.has(id));
+            if (!ids.length || !period) return { error: 'no_quote_yet', message: 'لا يوجد عرض سعر بعد؛ استدعي get_quote أولاً.' };
+            const signs = ids.map((id) => ctx.known.get(id));
+            const p = await priceOf(signs, period.start_date, period.end_date, { product_type: r.product_type, printing_id: r.printing_id }).catch(() => null);
+            const cities = await data.cities().catch(() => [] as any[]);
+            const cityName = cities.find((c: any) => Number(c.id) === Number(city_id ?? r.city_id))?.name ?? signs[0]?.city?.name ?? '';
+            const printing = (await data.printings().catch(() => [] as any[])).find((x: any) => Number(x.id) === Number(r.printing_id))?.type;
+            const text = [
+                `مرحباً، أرغب بحجز لوحات إعلانية (عبر ${cfg.agentName}):`,
+                customer_name ? `الاسم: ${customer_name}` : '',
+                `الشركة: ${r.company_name ?? ctx.lead?.company ?? ''}`,
+                ctx.lead?.business_type ? `النشاط: ${ctx.lead.business_type}` : '',
+                `المحافظة: ${cityName}`,
+                `الفترة: من ${period.start_date} إلى ${period.end_date}`,
+                printing ? `الطباعة: ${printing}` : '',
+                r.product_type != null ? `نوع المنتج: ${cfg.productTypeLabels[String(r.product_type)] ?? r.product_type}` : '',
+                'اللوحات:',
+                ...signs.map((s) => `- ${s.roadsign_code ?? s.id} | ${s.region?.name ?? ''} | ${s.place ?? ''}${s.template?.size ? ' | ' + s.template.size : ''}`),
+                p?.total_price != null ? `السعر المعروض: ${p.total_price} ${cfg.currency}` : '',
+            ].filter(Boolean).join('\n');
+            const phone = /حلب|aleppo/i.test(String(cityName)) ? cfg.contacts.aleppo : cfg.contacts.damascus;
+            ctx.whatsapp = { url: `https://wa.me/${waNumber(phone)}?text=${encodeURIComponent(text)}`, phone, text };
+            return { created: true, phone, total_price: p?.total_price, note: 'الرابط يظهر للزبون كزر واتساب في الواجهة. لا تكتبي الرابط في ردك.' };
+        },
+
+        async search_signs({ city_id, start_date, end_date, region_id, template_id, size_class }) {
+            const wanted = toSizeClass(size_class);
+            if (size_class && !wanted) return { error: 'invalid_size_class', allowed: ['small', 'medium', 'large', 'huge'] };
+            const fetched = await data.roadsigns({ city_id, start_date, end_date, region_id, template_id });
+            // size is decided from the real width x height of each sign's template
+            const all = wanted ? fetched.filter((s) => describeSize(s.template)?.size_class === wanted) : fetched;
             remember(all);
             // Only free signs that really match the requested filters may be shown as cards.
             // An empty result stays empty: nothing is substituted.
@@ -145,6 +291,7 @@ export function createTools(deps: { cfg: AiConfig; data: AiGateway; ctx: AgentCo
             const sorted = [...all].sort((a, b) => order[signStatus(a)] - order[signStatus(b)]);
             return {
                 total: all.length,
+                size_filter: wanted ? SIZE_LABEL_AR[wanted] : undefined,
                 free: all.filter((s) => signStatus(s) === 'free').length,
                 partial: all.filter((s) => signStatus(s) === 'partial').length,
                 signs: sorted.slice(0, MAX_SIGNS_TO_MODEL).map(compactSign),
@@ -158,8 +305,10 @@ export function createTools(deps: { cfg: AiConfig; data: AiGateway; ctx: AgentCo
         },
 
         // Deterministic alternatives engine: the model only narrates the result.
-        async suggest_alternatives({ city_id, start_date, end_date, region_id, template_id, max_price }) {
-            const pool = await data.roadsigns({ city_id, start_date, end_date });
+        async suggest_alternatives({ city_id, start_date, end_date, region_id, template_id, max_price, size_class }) {
+            const wanted = toSizeClass(size_class);
+            const bySize = (rows: any[]) => (wanted ? rows.filter((s) => describeSize(s.template)?.size_class === wanted) : rows);
+            const pool = bySize(await data.roadsigns({ city_id, start_date, end_date }));
             remember(pool);
             const free = pool.filter((s) => signStatus(s) === 'free');
             const sameRegion = (s: any) => !!region_id && Number(s.region_id) === Number(region_id);
@@ -177,7 +326,7 @@ export function createTools(deps: { cfg: AiConfig; data: AiGateway; ctx: AgentCo
                 const s2 = shiftDate(start_date, days);
                 const e2 = shiftDate(end_date, days);
                 if (new Date(s2) < new Date(iso(new Date()))) continue;
-                const rows = await data.roadsigns({ city_id, region_id, template_id, start_date: s2, end_date: e2 });
+                const rows = bySize(await data.roadsigns({ city_id, region_id, template_id, start_date: s2, end_date: e2 }));
                 remember(rows);
                 const f = rows.filter((s) => signStatus(s) === 'free');
                 if (f.length) shifted[`${days > 0 ? 'plus' : 'minus'}_7_days`] = { start_date: s2, end_date: e2, signs: f };
@@ -253,21 +402,47 @@ export function createTools(deps: { cfg: AiConfig; data: AiGateway; ctx: AgentCo
     const int = { type: 'integer' };
     const str = { type: 'string' };
 
+    const sizeProp = { type: 'string', enum: ['small', 'medium', 'large', 'huge'], description: 'صغير/متوسط/كبير/ضخم بحسب الطول×العرض الحقيقي للوحة' };
+
     const schemas = [
         fn('list_cities', 'قائمة المدن مع ids. استدعِها لتحويل اسم المدينة (مثلاً دمشق) إلى city_id.', {}),
         fn('list_printings', 'أنواع الطباعة وأسعارها (فلكس عاكس، فلكس عادي، طباعة خارجية). الافتراضي فلكس عادي؛ اذكري الخيارات فقط إذا سأل الزبون عن الطباعة.', {}),
         fn('list_regions', 'مناطق مدينة معينة مع ids. لتحويل اسم منطقة إلى region_id.', { city_id: int }, ['city_id']),
         fn(
             'find_region',
-            'ابحثي عن منطقة باسم كتبه الزبون (تتحمل الأخطاء الإملائية واللهجة: جميلية/جمايلية/جمالية). استخدميها دائماً لتحويل اسم المنطقة إلى region_id بدل التخمين. إن كانت النتيجة confident=false أو وُجد أكثر من احتمال، اسألي الزبون "تقصد كذا؟" ولا تبحثي بتخمين.',
+            'ابحثي عن منطقة في قاعدة بياناتنا الحقيقية. مرري نص الزبون كما كتبه (اسم المنطقة أو الجملة كاملة، يتحمل الأخطاء الإملائية واللهجة: جميلية/جمايلية/جمالية). city_id اختياري: يُستنتج من النص، وكل نتيجة تذكر مدينتها. استخدميها دائماً قبل أن تقولي "لا توجد منطقة". إن كانت confident=false أو وُجد أكثر من احتمال، اسألي الزبون "تقصد كذا؟". إن لم توجد فستُرجع available_regions الحقيقية لتعرضيها.',
             { name: str, city_id: int },
             ['name'],
         ),
         fn(
             'search_signs',
             'ابحث عن لوحات متاحة في مدينة ضمن فترة. region_id و template_id اختياريان.',
-            { city_id: int, start_date: { ...str, description: 'YYYY-MM-DD' }, end_date: { ...str, description: 'YYYY-MM-DD' }, region_id: int, template_id: int },
+            { city_id: int, start_date: { ...str, description: 'YYYY-MM-DD' }, end_date: { ...str, description: 'YYYY-MM-DD' }, region_id: int, template_id: int, size_class: sizeProp },
             ['city_id', 'start_date', 'end_date'],
+        ),
+        fn(
+            'list_sizes',
+            'الأحجام (صغير/متوسط/كبير/ضخم) الموجودة فعلاً في قاعدة بياناتنا، محسوبة من الطول×العرض، اختيارياً لمدينة/منطقة. اعرضي للزبون فقط ما تُرجعه هذه الأداة.',
+            { city_id: int, region_id: int },
+        ),
+        fn('list_product_types', 'أنواع المنتج المتاحة (ids وأسماؤها إن وُجدت) لسؤال الزبون عن نوع المنتج.', {}),
+        fn(
+            'get_quote',
+            'عرض السعر الرسمي (يستدعي حاسبة السعر get-calculate-Amount). لا تعطي سعراً بدونها. تُرجع missing إن نقص شيء من الأسئلة الثابتة. تبحث عن اللوحات المتاحة وغير المحجوزة وتعرض كروتها بأسعارها.',
+            {
+                city_id: int, region_id: int, size_class: sizeProp, template_id: int,
+                start_date: { ...str, description: 'YYYY-MM-DD' }, end_date: { ...str, description: 'YYYY-MM-DD' },
+                printing_id: { ...int, description: 'نوع الطباعة من list_printings' },
+                product_type: { ...int, description: 'نوع المنتج من list_product_types' },
+                company_name: str,
+            },
+            ['city_id', 'start_date', 'end_date', 'printing_id', 'product_type', 'company_name'],
+        ),
+        fn(
+            'whatsapp_link',
+            'عندما يوافق الزبون على إكمال الحجز: يجهّز رسالة واتساب جاهزة (رابط مجاني، بدون API) تظهر له كزر في الواجهة. مرري اللوحات التي اختارها.',
+            { sign_ids: { type: 'array', items: int }, city_id: int, customer_name: str },
+            ['sign_ids'],
         ),
         fn(
             'get_price',
@@ -278,7 +453,7 @@ export function createTools(deps: { cfg: AiConfig; data: AiGateway; ctx: AgentCo
         fn(
             'suggest_alternatives',
             'بدائل حقيقية ومسعّرة عندما يطلب الزبون صراحةً بدائل أو يقول غالي/لم يعجبني: قالب آخر، منطقة أخرى، أو تواريخ قريبة. لا تستدعِها تلقائياً عند غياب النتائج.',
-            { city_id: int, start_date: str, end_date: str, region_id: int, template_id: int, max_price: { type: 'number', description: 'ميزانية الزبون إن ذكرها' } },
+            { city_id: int, start_date: str, end_date: str, region_id: int, template_id: int, size_class: sizeProp, max_price: { type: 'number', description: 'ميزانية الزبون إن ذكرها' } },
             ['city_id', 'start_date', 'end_date'],
         ),
         fn(
