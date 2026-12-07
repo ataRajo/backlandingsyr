@@ -84,10 +84,12 @@ export function matchRegions(query: string, regions: any[], cityId?: number) {
     const ranked: RegionMatch[] = pool
         .map((r) => ({ id: Number(r.id), name: String(r.name), city_id: Number(r.city_id), score: Math.round(similarityInText(query, r.name) * 100) / 100 }))
         .filter((m) => m.score >= 0.6)
-        .sort((a, b) => b.score - a.score)
+        // on a tie the more specific (longer) name wins: "الحمدانية دوار الاطفائية" -> "الحمدانية - دوار الاطفائية"
+        .sort((a, b) => b.score - a.score || normalizeAr(b.name).length - normalizeAr(a.name).length)
         .slice(0, 4);
     const [first, second] = ranked;
-    const confident = !!first && first.score >= 0.8 && (!second || first.score - second.score >= 0.1);
+    const narrower = !!second && second.score === first?.score && normalizeAr(first.name).includes(normalizeAr(second.name));
+    const confident = !!first && first.score >= 0.8 && (!second || first.score - second.score >= 0.1 || narrower);
     return { confident, matches: ranked };
 }
 

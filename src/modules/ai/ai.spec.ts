@@ -82,7 +82,7 @@ describe('AI employee tools', () => {
         const t = createTools({ cfg, data: fake(), ctx });
         await t.impl.search_signs({ city_id: 12, start_date: '2026-11-03', end_date: '2026-12-04' }); // known signs exist
         const none = await t.impl.search_signs({ city_id: 12, start_date: '2026-11-03', end_date: '2026-12-04', region_id: 999 });
-        expect(none.total).toBe(0);
+        expect(none.error).toBe('invalid_region_id'); // an id that is not in our DB is refused
         const r = await t.impl.present_signs({ sign_ids: [1813, 1785], start_date: '2026-11-03', end_date: '2026-12-04' });
         expect(r.displayed).toBe(0);
     });
@@ -150,7 +150,7 @@ describe('AI employee tools', () => {
         const ctx: any = mkCtx();
         const t = createTools({ cfg, data, ctx });
         const q = await t.impl.get_quote({
-            city_id: 11, region_id: 135, size_class: 'large', start_date: '2026-11-03', end_date: '2026-12-04',
+            city_id: 12, region_id: 135, size_class: 'large', start_date: '2026-11-03', end_date: '2026-12-04',
             printing_id: 2, product_type: 1, company_name: 'مطعم الشام',
         });
         expect(q.ready).toBe(true);
@@ -160,8 +160,8 @@ describe('AI employee tools', () => {
 
         const w = await t.impl.whatsapp_link({ sign_ids: [1813], customer_name: 'أحمد' });
         expect(w.created).toBe(true);
-        expect(ctx.whatsapp.phone).toBe('+963 21 222'); // city 11 = حلب -> Aleppo office
-        expect(ctx.whatsapp.url).toMatch(/^https:\/\/wa\.me\/96321222\?text=/);
+        expect(ctx.whatsapp.phone).toBe('+963 11 111'); // city 12 = دمشق -> Damascus office
+        expect(ctx.whatsapp.url).toMatch(/^https:\/\/wa\.me\/96311111\?text=/);
         expect(ctx.whatsapp.text).toContain('مطعم الشام');
         expect(ctx.whatsapp.text).toContain('1089');
         expect(ctx.whatsapp.text).toContain('2026-11-03');
@@ -189,6 +189,68 @@ describe('AI employee tools', () => {
         expect(q.by_size.map((g: any) => g.size_label)).toEqual(['صغير', 'كبير']); // smallest first
         expect(q.by_size[0].signs[0]).toMatchObject({ id: 2001, width_m: 2, height_m: 1, area_m2: 2, price: 1089 });
         expect(ctx.shown.map((x: any) => x.id)).toEqual([2001, 1813]);
+    });
+
+    // Real Aleppo data: الحمدانية (200), الحمدانية - دوار الاطفائية (196), التلل (180).
+    const aleppo = () => {
+        const d = fake();
+        const EV = { id: 5, model: 'EV', type: 'جزرة', display_type: 'physical', size: '210X120' };
+        const L = { id: 6, model: 'L', type: 'عرضي', display_type: 'physical', size: '300X150' };
+        const XL2 = { id: 7, model: 'XL2', type: 'عرضي', display_type: 'physical', size: '500X250' };
+        const a = (id: number, r: number, rn: string, t: any, place: string, dir: string) =>
+            sign(id, r, rn, t, { city_id: 11, city: { id: 11, name: 'حلب' }, place, directions: dir });
+        d.regions = async () => [
+            { id: 200, name: 'الحمدانية', city_id: 11 }, { id: 196, name: 'الحمدانية - دوار الاطفائية', city_id: 11 },
+            { id: 180, name: 'التلل', city_id: 11 }, { id: 153, name: 'المزة', city_id: 12 },
+        ];
+        d.roadsigns = async (p) => {
+            let rows = [
+                a(1970, 200, 'الحمدانية', XL2, 'مثلث مدخل الحي الاول', 'للقادم من الحي الاول'),
+                a(1845, 200, 'الحمدانية', L, 'امام مدرسة الكمال الخاصة', 'عكس اتجاه السير'),
+                a(1842, 196, 'الحمدانية - دوار الاطفائية', L, 'على دوار الاطفائية', 'على دوار الاطفائية'),
+                a(1764, 196, 'الحمدانية - دوار الاطفائية', EV, 'على الدوار', 'للقادم من الحي الاول'),
+                a(1468, 180, 'التلل', EV, 'مدخل التلل', 'طلعة التلل'),
+            ];
+            if (p.region_id) rows = rows.filter((r) => r.region_id === +p.region_id);
+            return rows;
+        };
+        return d;
+    };
+    const dates = { city_id: 11, start_date: '2026-12-15', end_date: '2026-12-29' };
+
+    it('region is resolved by name on the server: الحمدانية never returns التلل signs', async () => {
+        const ctx: any = { ...mkCtx(), userText: 'طيب عطيني شو عندي لوحات ممكن آخدها بالحمدانية' };
+        const t = createTools({ cfg, data: aleppo(), ctx });
+        const r = await t.impl.search_signs({ ...dates, region: 'بالحمدانية' });
+        expect(r.region).toBe('الحمدانية');
+        expect(r.signs.map((s: any) => s.id).sort()).toEqual([1845, 1970]);
+        expect(r.signs.find((s: any) => s.id === 1970).size_m).toBe('5×2.5 م');
+        expect(r.related_regions).toEqual(['الحمدانية - دوار الاطفائية']);
+        // a guessed id from another city/region is refused instead of silently searching it
+        expect((await t.impl.search_signs({ ...dates, region_id: 153 })).error).toBe('invalid_region_id');
+        // the name wins over a wrong id
+        expect((await t.impl.search_signs({ ...dates, region: 'الحمدانية', region_id: 180 })).region).toBe('الحمدانية');
+    });
+
+    it('a size filter the customer never asked for is ignored (all sizes of the region are listed)', async () => {
+        const ctx: any = { ...mkCtx(), userText: 'بدي بالحمدانية دوار الإطفائية' };
+        const t = createTools({ cfg, data: aleppo(), ctx });
+        const r = await t.impl.search_signs({ ...dates, region: 'الحمدانية دوار الإطفائية', size_class: 'small' });
+        expect(r.region).toBe('الحمدانية - دوار الاطفائية');
+        expect(r.size_filter_ignored).toBeDefined();
+        expect(r.signs.map((s: any) => s.size_m).sort()).toEqual(['2.1×1.2 م', '3×1.5 م']);
+        // when the customer did ask for a size, other sizes in the same region are reported
+        ctx.userText = 'بدي لوحة صغيرة بدوار الاطفائية';
+        const small = await t.impl.search_signs({ ...dates, region: 'دوار الاطفائية', size_class: 'small' });
+        expect(small.signs.map((s: any) => s.id)).toEqual([1764]);
+        expect(small.other_sizes_here).toEqual({ 'متوسط': 1 });
+    });
+
+    it('unknown or ambiguous region names are reported, never replaced by another region', async () => {
+        const t = createTools({ cfg, data: aleppo(), ctx: mkCtx() });
+        const r = await t.impl.search_signs({ ...dates, region: 'منطقة وهمية' });
+        expect(r.error).toBe('region_not_found');
+        expect(r.available_regions).toContain('الحمدانية');
     });
 
     it('status helper', () => {
