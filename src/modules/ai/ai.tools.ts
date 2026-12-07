@@ -1,6 +1,6 @@
 import { AiGateway } from './ai.gateway';
 import { AiConfig, waNumber } from './ai.config';
-import { matchCity, matchRegions } from './ai.match';
+import { matchCity, matchRegions, normalizeAr } from './ai.match';
 import { describeSize, SIZE_LABEL_AR, SizeClass, toSizeClass } from './ai.size';
 
 // Tools the model can call. Everything returned to the model comes from the company's
@@ -23,6 +23,16 @@ export function signStatus(s: any): SignStatus {
     return Array.isArray(s.available_date_ranges) && s.available_date_ranges.length ? 'partial' : 'booked';
 }
 
+/** Did the customer ever name a size (صغير/كبير/3×6 ...)? Size filters are only allowed then. */
+const SIZE_WORDS = /صغير|متوسط|وسط|كبير|ضخم|عملاق|small|medium|large|big|huge|\d+(?:[.,]\d+)?\s*[xX×*]\s*\d+/i;
+export const customerAskedForSize = (text?: string) => text === undefined || SIZE_WORDS.test(text);
+
+/** "3×1.5 م" from the template's real width x height. */
+const sizeText = (t: any) => {
+    const d = describeSize(t);
+    return d?.width_m && d?.height_m ? `${d.width_m}×${d.height_m} م` : d ? `${d.area_m2} م²` : undefined;
+};
+
 const sizeInfo = (t: any) => {
     const d = describeSize(t);
     return d ? { size_class: d.size_class, size_label: d.size_label, area_m2: d.area_m2, width_m: d.width_m, height_m: d.height_m } : {};
@@ -39,6 +49,7 @@ export function compactSign(s: any) {
         region: s.region?.name,
         region_id: s.region_id,
         city: s.city?.name,
+        size_m: sizeText(s.template),
         template_id: s.template_id,
         template: s.template
             ? { model: s.template.model, type: s.template.type, display: s.template.display_type, size: s.template.size, ...sizeInfo(s.template) }
@@ -80,11 +91,47 @@ export interface AgentContext {
     whatsapp?: { url: string; phone: string; text: string } | null;
     /** The answers collected by the fixed scenario (kept server-side for the WhatsApp message). */
     request?: Record<string, any>;
+    /** Everything the customer wrote in this conversation (used to refuse size filters nobody asked for). */
+    userText?: string;
 }
 
 export function createTools(deps: { cfg: AiConfig; data: AiGateway; ctx: AgentContext }) {
     const { cfg, data, ctx } = deps;
     const remember = (signs: any[]) => signs.forEach((s) => ctx.known.set(Number(s.id), s));
+
+    /**
+     * The region is decided HERE from the real region list, never guessed by the model:
+     * `region` (the customer's words) is matched by name; a bare `region_id` must exist and belong to the city.
+     * Returns null when no region was asked for.
+     */
+    async function resolveRegion(a: { city_id?: number; region?: string; region_id?: number }) {
+        const hasName = !!String(a.region ?? '').trim();
+        if (!hasName && !a.region_id) return { region: null as any };
+        const regions = await data.regions();
+        const inCity = (r: any) => !a.city_id || Number(r.city_id) === Number(a.city_id);
+        let chosen: any;
+        if (hasName) {
+            const m = matchRegions(String(a.region), regions, a.city_id);
+            if (!m.matches.length) {
+                return { error: { error: 'region_not_found', region: a.region, available_regions: regions.filter(inCity).map((r: any) => r.name).slice(0, 60),
+                    message: 'هذه المنطقة غير موجودة في قاعدة بياناتنا لهذه المحافظة. قولي ذلك بصراحة واعرضي المناطق المتوفرة. لا تبحثي في منطقة أخرى بدلاً منها.' } };
+            }
+            if (!m.confident) {
+                return { error: { error: 'region_ambiguous', options: m.matches.map((x) => x.name), message: 'اسألي الزبون أي منطقة يقصد من options قبل البحث.' } };
+            }
+            chosen = regions.find((r: any) => Number(r.id) === m.matches[0].id);
+        } else {
+            chosen = regions.find((r: any) => Number(r.id) === Number(a.region_id));
+            if (!chosen || !inCity(chosen)) {
+                return { error: { error: 'invalid_region_id', message: 'region_id غير صحيح لهذه المحافظة. لا تخمّني الأرقام: مرري اسم المنطقة كما كتبه الزبون في region.' } };
+            }
+        }
+        const base = normalizeAr(chosen.name);
+        const related = regions
+            .filter((r: any) => Number(r.id) !== Number(chosen.id) && Number(r.city_id) === Number(chosen.city_id) && normalizeAr(r.name).includes(base))
+            .map((r: any) => r.name);
+        return { region: { id: Number(chosen.id), name: String(chosen.name), city_id: Number(chosen.city_id), related } };
+    }
 
     async function priceOf(signs: any[], start: string, end: string, opts: { product_type?: number; printing_id?: number } = {}) {
         const payload = {
@@ -150,8 +197,10 @@ export function createTools(deps: { cfg: AiConfig; data: AiGateway; ctx: AgentCo
         },
 
         // Sizes that really exist in our DB (decided by width x height), optionally for a city/region.
-        async list_sizes({ city_id, region_id }) {
-            const templates = await data.templates({ city_id, region_id });
+        async list_sizes({ city_id, region, region_id }) {
+            const rr = await resolveRegion({ city_id, region, region_id });
+            if (rr.error) return rr.error;
+            const templates = await data.templates({ city_id, region_id: rr.region?.id });
             const groups: Record<string, any> = {};
             for (const t of templates) {
                 const d = describeSize(t);
@@ -161,6 +210,7 @@ export function createTools(deps: { cfg: AiConfig; data: AiGateway; ctx: AgentCo
             }
             const order: SizeClass[] = ['small', 'medium', 'large', 'huge'];
             return {
+                region: rr.region?.name,
                 available_sizes: order.filter((k) => groups[k]).map((k) => groups[k]),
                 missing_sizes: order.filter((k) => !groups[k]).map((k) => SIZE_LABEL_AR[k]),
             };
@@ -185,9 +235,10 @@ export function createTools(deps: { cfg: AiConfig; data: AiGateway; ctx: AgentCo
 
             const found = await impl.search_signs({
                 city_id: a.city_id, start_date: a.start_date, end_date: a.end_date,
-                region_id: a.region_id, template_id: a.template_id, size_class: a.size_class,
+                region: a.region, region_id: a.region_id, template_id: a.template_id, size_class: a.size_class,
             });
             if (found.error) return found;
+            a = { ...a, region_id: found.region_id, size_class: found.size_class };
             // Every free sign that really matches (not only the few the model saw), smallest first.
             const free = [...(ctx.presentable ?? [])]
                 .map((id) => ctx.known.get(id))
@@ -195,7 +246,7 @@ export function createTools(deps: { cfg: AiConfig; data: AiGateway; ctx: AgentCo
                 .sort((x, y) => (describeSize(x.template)?.area_m2 ?? 0) - (describeSize(y.template)?.area_m2 ?? 0) || String(x.roadsign_code).localeCompare(String(y.roadsign_code)));
             ctx.shown = [];
             if (!free.length) {
-                return { ready: true, available: 0, message: 'لا توجد لوحات متاحة بهذه المواصفات في هذه الفترة. اعرضي على الزبون تغيير المنطقة/الحجم/التواريخ أو اقتراح مناطق أخرى.' };
+                return { ready: true, available: 0, region: found.region, other_sizes_here: found.other_sizes_here, message: 'لا توجد لوحات متاحة بهذه المواصفات في هذه الفترة. اعرضي على الزبون تغيير المنطقة/الحجم/التواريخ أو اقتراح مناطق أخرى.' };
             }
             // One official calculator call per sign (so each has its own price), a few at a time.
             const opts = { product_type: a.product_type, printing_id: a.printing_id };
@@ -221,6 +272,7 @@ export function createTools(deps: { cfg: AiConfig; data: AiGateway; ctx: AgentCo
                     name: x.s.place,
                     directions: x.s.directions,
                     region: x.s.region?.name,
+                    size_m: sizeText(x.s.template),
                     model: x.s.template?.model,
                     display: x.s.template?.display_type,
                     width_m: d?.width_m,
@@ -233,6 +285,9 @@ export function createTools(deps: { cfg: AiConfig; data: AiGateway; ctx: AgentCo
             }
             return {
                 ready: true,
+                region: found.region,
+                related_regions: found.related_regions,
+                size_filter_ignored: found.size_filter_ignored,
                 available_total: free.length,
                 listed: ok.length,
                 more_not_listed: free.length > ok.length ? free.length - ok.length : undefined,
@@ -271,31 +326,51 @@ export function createTools(deps: { cfg: AiConfig; data: AiGateway; ctx: AgentCo
             return { created: true, phone, total_price: p?.total_price, note: 'الرابط يظهر للزبون كزر واتساب في الواجهة. لا تكتبي الرابط في ردك.' };
         },
 
-        async search_signs({ city_id, start_date, end_date, region_id, template_id, size_class }) {
-            const wanted = toSizeClass(size_class);
+        async search_signs({ city_id, start_date, end_date, region, region_id, template_id, size_class }) {
+            ctx.presentable = new Set(); // a failed or empty search must not leave older signs presentable
+            let wanted = toSizeClass(size_class);
             if (size_class && !wanted) return { error: 'invalid_size_class', allowed: ['small', 'medium', 'large', 'huge'] };
-            const fetched = await data.roadsigns({ city_id, start_date, end_date, region_id, template_id });
+            // A size filter the customer never asked for hides real signs: drop it.
+            const sizeIgnored = !!wanted && !customerAskedForSize(ctx.userText);
+            if (sizeIgnored) wanted = null;
+            const rr = await resolveRegion({ city_id, region, region_id });
+            if (rr.error) return rr.error;
+            const rid = rr.region?.id;
+            const fetched = await data.roadsigns({ city_id, start_date, end_date, region_id: rid, template_id });
+            // never trust the upstream filter alone: other regions are dropped here
+            const inRegion = fetched.filter((s) => !rid || Number(s.region_id) === Number(rid));
             // size is decided from the real width x height of each sign's template
-            const all = wanted ? fetched.filter((s) => describeSize(s.template)?.size_class === wanted) : fetched;
+            const all = wanted ? inRegion.filter((s) => describeSize(s.template)?.size_class === wanted) : inRegion;
             remember(all);
             // Only free signs that really match the requested filters may be shown as cards.
             // An empty result stays empty: nothing is substituted.
             ctx.presentable = new Set(
                 all
                     .filter((s) => signStatus(s) === 'free')
-                    .filter((s) => !region_id || Number(s.region_id) === Number(region_id))
                     .filter((s) => !template_id || Number(s.template_id) === Number(template_id))
                     .map((s) => Number(s.id)),
             );
+            const otherSizes: Record<string, number> = {};
+            if (wanted) for (const s of inRegion) {
+                const d = describeSize(s.template);
+                if (d && d.size_class !== wanted) otherSizes[d.size_label] = (otherSizes[d.size_label] || 0) + 1;
+            }
             const order = { free: 0, partial: 1, booked: 2 };
             const sorted = [...all].sort((a, b) => order[signStatus(a)] - order[signStatus(b)]);
             return {
-                total: all.length,
+                region: rr.region?.name,
+                region_id: rid,
+                related_regions: rr.region?.related.length ? rr.region.related : undefined,
+                size_class: wanted ?? undefined,
                 size_filter: wanted ? SIZE_LABEL_AR[wanted] : undefined,
+                size_filter_ignored: sizeIgnored ? 'الزبون لم يطلب حجماً، فعُرضت كل الأحجام' : undefined,
+                other_sizes_here: Object.keys(otherSizes).length ? otherSizes : undefined,
+                total: all.length,
                 free: all.filter((s) => signStatus(s) === 'free').length,
                 partial: all.filter((s) => signStatus(s) === 'partial').length,
                 signs: sorted.slice(0, MAX_SIGNS_TO_MODEL).map(compactSign),
-                note: all.length > MAX_SIGNS_TO_MODEL ? `showing ${MAX_SIGNS_TO_MODEL} of ${all.length}; narrow by region/template` : undefined,
+                note: all.length > MAX_SIGNS_TO_MODEL ? `showing ${MAX_SIGNS_TO_MODEL} of ${all.length}; narrow by region/size` : undefined,
+                rules: 'اذكري كل لوحة بمكانها (place) واتجاهها (directions) ومقاسها (size_m) كما هي حرفياً، ومنطقتها هي region فقط. لا تكتبي سعراً ولا "سيتم تحديده"؛ السعر يأتي من get_quote. إن كان related_regions موجوداً فأخبري الزبون أن لدينا أيضاً هذه المناطق القريبة.',
             };
         },
 
@@ -305,8 +380,11 @@ export function createTools(deps: { cfg: AiConfig; data: AiGateway; ctx: AgentCo
         },
 
         // Deterministic alternatives engine: the model only narrates the result.
-        async suggest_alternatives({ city_id, start_date, end_date, region_id, template_id, max_price, size_class }) {
-            const wanted = toSizeClass(size_class);
+        async suggest_alternatives({ city_id, start_date, end_date, region, region_id: rawRegionId, template_id, max_price, size_class }) {
+            const rr = await resolveRegion({ city_id, region, region_id: rawRegionId });
+            if (rr.error) return rr.error;
+            const region_id = rr.region?.id;
+            const wanted = customerAskedForSize(ctx.userText) ? toSizeClass(size_class) : null;
             const bySize = (rows: any[]) => (wanted ? rows.filter((s) => describeSize(s.template)?.size_class === wanted) : rows);
             const pool = bySize(await data.roadsigns({ city_id, start_date, end_date }));
             remember(pool);
@@ -402,6 +480,8 @@ export function createTools(deps: { cfg: AiConfig; data: AiGateway; ctx: AgentCo
     const int = { type: 'integer' };
     const str = { type: 'string' };
 
+    const regionProp = { type: 'string', description: 'اسم المنطقة كما كتبه الزبون (مثلاً: الحمدانية، دوار الاطفائية). يُطابَق مع قاعدة البيانات في الخادم. فضّليه دائماً على region_id.' };
+    const regionIdProp = { type: 'integer', description: 'فقط إن رجع حرفياً من find_region/list_regions. لا تخمّنيه أبداً.' };
     const sizeProp = { type: 'string', enum: ['small', 'medium', 'large', 'huge'], description: 'صغير/متوسط/كبير/ضخم بحسب الطول×العرض الحقيقي للوحة' };
 
     const schemas = [
@@ -416,21 +496,21 @@ export function createTools(deps: { cfg: AiConfig; data: AiGateway; ctx: AgentCo
         ),
         fn(
             'search_signs',
-            'ابحث عن لوحات متاحة في مدينة ضمن فترة. region_id و template_id اختياريان.',
-            { city_id: int, start_date: { ...str, description: 'YYYY-MM-DD' }, end_date: { ...str, description: 'YYYY-MM-DD' }, region_id: int, template_id: int, size_class: sizeProp },
+            'ابحث عن لوحات متاحة في مدينة ضمن فترة. region (اسم المنطقة) و size_class اختياريان؛ لا تمرري size_class إلا إن طلب الزبون حجماً صراحةً.',
+            { city_id: int, start_date: { ...str, description: 'YYYY-MM-DD' }, end_date: { ...str, description: 'YYYY-MM-DD' }, region: regionProp, region_id: regionIdProp, template_id: int, size_class: sizeProp },
             ['city_id', 'start_date', 'end_date'],
         ),
         fn(
             'list_sizes',
             'الأحجام (صغير/متوسط/كبير/ضخم) الموجودة فعلاً في قاعدة بياناتنا، محسوبة من الطول×العرض، اختيارياً لمدينة/منطقة. اعرضي للزبون فقط ما تُرجعه هذه الأداة.',
-            { city_id: int, region_id: int },
+            { city_id: int, region: regionProp, region_id: regionIdProp },
         ),
         fn('list_product_types', 'أنواع المنتج المتاحة (ids وأسماؤها إن وُجدت) لسؤال الزبون عن نوع المنتج.', {}),
         fn(
             'get_quote',
             'عرض السعر الرسمي (يستدعي حاسبة السعر get-calculate-Amount). لا تعطي سعراً بدونها. تُرجع missing إن نقص شيء من الأسئلة الثابتة. تبحث عن اللوحات المتاحة وغير المحجوزة وتعرض كروتها بأسعارها.',
             {
-                city_id: int, region_id: int, size_class: sizeProp, template_id: int,
+                city_id: int, region: regionProp, region_id: regionIdProp, size_class: sizeProp, template_id: int,
                 start_date: { ...str, description: 'YYYY-MM-DD' }, end_date: { ...str, description: 'YYYY-MM-DD' },
                 printing_id: { ...int, description: 'نوع الطباعة من list_printings' },
                 product_type: { ...int, description: 'نوع المنتج من list_product_types' },
@@ -453,7 +533,7 @@ export function createTools(deps: { cfg: AiConfig; data: AiGateway; ctx: AgentCo
         fn(
             'suggest_alternatives',
             'بدائل حقيقية ومسعّرة عندما يطلب الزبون صراحةً بدائل أو يقول غالي/لم يعجبني: قالب آخر، منطقة أخرى، أو تواريخ قريبة. لا تستدعِها تلقائياً عند غياب النتائج.',
-            { city_id: int, start_date: str, end_date: str, region_id: int, template_id: int, size_class: sizeProp, max_price: { type: 'number', description: 'ميزانية الزبون إن ذكرها' } },
+            { city_id: int, start_date: str, end_date: str, region: regionProp, region_id: regionIdProp, template_id: int, size_class: sizeProp, max_price: { type: 'number', description: 'ميزانية الزبون إن ذكرها' } },
             ['city_id', 'start_date', 'end_date'],
         ),
         fn(
